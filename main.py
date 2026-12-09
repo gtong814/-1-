@@ -2,18 +2,37 @@ import os
 import requests
 import pandas as pd
 import akshare as ak
+import yfinance as yf
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 # ==========================================
-# 1. 抓取 SPDR GLD 每日持倉 (akshare)
+# 1. 抓取 COMEX 黃金期貨價格 (yfinance: GC=F)
+# ==========================================
+def fetch_gold_price(period="1y"):
+    df = yf.download("GC=F", period=period, interval="1d", auto_adjust=False, progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.reset_index()
+    date_col = "Date" if "Date" in df.columns else df.columns[0]
+
+    out = pd.DataFrame()
+    out["Date"] = pd.to_datetime(df[date_col]).dt.tz_localize(None)
+    out["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+    out = out.dropna().sort_values("Date").drop_duplicates("Date").reset_index(drop=True)
+    out["Pct_Chg"] = out["Close"].pct_change() * 100
+    out["MA20"] = out["Close"].rolling(20).mean()
+    return out
+
+# ==========================================
+# 2. 抓取 SPDR GLD 每日持倉 (akshare)
 # ==========================================
 def fetch_gld_akshare(days=250):
     df = ak.fund_gold_etf_holding_js()
-    
+
     date_col = next(c for c in df.columns if "日期" in str(c) or "date" in str(c).lower())
     tonnes_col = next(c for c in df.columns if any(k in str(c) for k in ["总库存", "總庫存", "持仓", "持倉", "吨", "tonnes"]))
-    
+
     out = pd.DataFrame()
     out["Date"] = pd.to_datetime(df[date_col], errors="coerce")
     out["GLD_Tonnes"] = pd.to_numeric(
@@ -26,7 +45,7 @@ def fetch_gld_akshare(days=250):
     return out.tail(days).reset_index(drop=True)
 
 # ==========================================
-# 2. 抓取 CFTC COMEX 黃金期貨 COT 報告
+# 3. 抓取 CFTC COMEX 黃金期貨 COT 報告
 # ==========================================
 def fetch_cftc_gold_cot(weeks=52):
     url = "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
@@ -38,13 +57,13 @@ def fetch_cftc_gold_cot(weeks=52):
     resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     df = pd.DataFrame(resp.json())
-    
+
     out = pd.DataFrame()
     out["Date"] = pd.to_datetime(df["report_date_as_yyyy_mm_dd"])
     out["MM_Long"] = pd.to_numeric(df["m_money_positions_long_all"], errors="coerce")
     out["MM_Short"] = pd.to_numeric(df["m_money_positions_short_all"], errors="coerce")
     out["Open_Interest"] = pd.to_numeric(df["open_interest_all"], errors="coerce")
-    
+
     out = out.sort_values("Date").reset_index(drop=True)
     out["MM_Net"] = out["MM_Long"] - out["MM_Short"]
     out["MM_WoW_Chg"] = out["MM_Net"].diff()
@@ -52,10 +71,10 @@ def fetch_cftc_gold_cot(weeks=52):
     return out
 
 # ==========================================
-# 3. 各國央行黃金增減數據（來源：IMF / WGC / 人行，按月維護）
+# 4. 各國央行黃金增減數據（來源：IMF / WGC / 人行，按月維護）
 # ==========================================
 CB_LAST_UPDATED = "2026-12（統計至 2026 Q3–11 月）"
-CB_GLOBAL_NET_12M = 332.0  # IMF 統計全球 78 國近 12 個月淨增持（公噸）
+CB_GLOBAL_NET_12M = 332.0
 
 CB_DATA = [
     {"country": "波蘭 (Poland)", "change_t": 159.0, "total_t": 700.0, "note": "全球最大買家，已達 700 噸目標"},
@@ -72,11 +91,18 @@ CB_DATA = [
 ]
 
 # ==========================================
-# 4. 自動生成倉位評論邏輯
+# 5. 自動生成倉位與價量評論
 # ==========================================
-def generate_commentary(gld_df, cot_df):
+def generate_commentary(price_df, gld_df, cot_df):
+    latest_px = price_df.iloc[-1]
     latest_gld = gld_df.iloc[-1]
     latest_cot = cot_df.iloc[-1]
+
+    gold_px = latest_px["Close"]
+    gold_pct = latest_px["Pct_Chg"] if pd.notna(latest_px["Pct_Chg"]) else 0.0
+    gold_ma20 = latest_px["MA20"] if pd.notna(latest_px["MA20"]) else gold_px
+    px_date = latest_px["Date"].strftime("%Y-%m-%d")
+    px_trend = "站穩 20 日均線上方" if gold_px >= gold_ma20 else "位於 20 日均線下方"
 
     gld_tonnes = latest_gld["GLD_Tonnes"]
     gld_1d = latest_gld["GLD_Daily_Chg"] if pd.notna(latest_gld["GLD_Daily_Chg"]) else 0.0
@@ -92,22 +118,22 @@ def generate_commentary(gld_df, cot_df):
     if gld_5d >= 0 and mm_wow >= 0:
         regime_tag = "期現同步加倉（多頭共振）"
         tag_color = "#26A69A"
-        summary = "中長線實物 ETF 與短中期期貨管理基金同步增倉，配合全球央行中長期買盤支撐，屬於最健康的推升格局。"
+        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），中長線實物 ETF 與期貨管理基金同步增倉，資金方向一致，屬於健康推升格局。"
     elif gld_5d >= 0 and mm_wow < 0:
         regime_tag = "期貨減倉、實物低接（籌碼分化）"
         tag_color = "#FFB300"
-        summary = "期貨投機資金主動降溫減倉，但實物 ETF 近 5 日錄得淨流入，疊加央行結構性買盤，顯示回調區間具備承接力道。"
+        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），期貨投機資金主動降溫減倉，但實物 ETF 近 5 日錄得淨流入，顯示回調區間具備承接力道。"
     elif gld_5d < 0 and mm_wow >= 0:
         regime_tag = "期貨獨強、實物未跟進（過熱警戒）"
         tag_color = "#FF7043"
-        summary = "近期多頭動能主要由期貨槓桿資金推動，實物 ETF 持倉反呈流出，需留意短線擁擠度過高引發的獲利回吐。"
+        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），近期動能主要由期貨槓桿資金推動，實物 ETF 反呈流出，需留意短線擁擠度過高引發的回吐。"
     else:
         regime_tag = "期現同步減倉（資金撤離）"
         tag_color = "#EF5350"
-        summary = "實物 ETF 與期貨管理基金同步縮減多頭部位，短線走勢易受壓制，需觀察各國央行逢低購金能否穩住下檔。"
+        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），實物 ETF 與期貨管理基金同步縮減多頭部位，短線走勢易受壓制。"
 
     if mm_wow < 0 and oi_wow < 0:
-        cot_detail = f"管理基金淨多頭單週減少 {abs(mm_wow):,.0f} 口，且總未平倉量同步收縮 {abs(oi_wow):,.0f} 口，偏向「多頭獲利了結／防禦性去槓桿」，而非空頭大舉進場壓盤。"
+        cot_detail = f"管理基金淨多頭單週減少 {abs(mm_wow):,.0f} 口，且總未平倉量同步收縮 {abs(oi_wow):,.0f} 口，偏向「多頭獲利了結／防禦性去槓桿」，而非空頭大舉壓盤。"
     elif mm_wow < 0 and oi_wow >= 0:
         cot_detail = f"管理基金淨多頭單週減少 {abs(mm_wow):,.0f} 口，但總未平倉量逆勢增加 {oi_wow:,.0f} 口，需留意新空單進場施壓的風險。"
     elif mm_wow >= 0 and oi_wow >= 0:
@@ -117,7 +143,7 @@ def generate_commentary(gld_df, cot_df):
 
     gld_trend = "淨流入" if gld_5d >= 0 else "淨流出"
     gld_detail = f"截至 {gld_date}，SPDR GLD 總持倉為 {gld_tonnes:,.2f} 公噸（最新單日 {gld_1d:+.2f} 噸，近 5 個交易日累計{gld_trend} {abs(gld_5d):.2f} 噸）。"
-    cb_detail = f"據 IMF 與世界黃金協會最新統計，近 12 個月全球央行淨增持 {CB_GLOBAL_NET_12M:+.0f} 公噸；以波蘭（+159 噸）與中國（連續 25 個月增持，總量躍居全球第三）為主力買盤，俄羅斯（-71.5 噸）為主要賣方，主權資金仍為金價提供中長期底部支撐。"
+    cb_detail = f"據 IMF 與世界黃金協會統計，近 12 個月全球央行淨增持 {CB_GLOBAL_NET_12M:+.0f} 公噸；以波蘭（+159 噸）與中國（連增 25 個月）為主力買盤，俄羅斯（-71.5 噸）為主要賣方。"
 
     return {
         "regime_tag": regime_tag,
@@ -126,6 +152,10 @@ def generate_commentary(gld_df, cot_df):
         "gld_detail": gld_detail,
         "cot_detail": f"截至 {cot_date}，{cot_detail}",
         "cb_detail": cb_detail,
+        "gold_px": gold_px,
+        "gold_pct": gold_pct,
+        "gold_ma20": gold_ma20,
+        "px_date": px_date,
         "gld_tonnes": gld_tonnes,
         "gld_1d": gld_1d,
         "gld_5d": gld_5d,
@@ -138,33 +168,58 @@ def generate_commentary(gld_df, cot_df):
     }
 
 # ==========================================
-# 5. 建立圖表一：GLD 與 CFTC COT 三層互動圖
+# 6. 建立圖表一：四層互動圖（金價 + GLD/COT + 柱狀圖）
 # ==========================================
+price_df = fetch_gold_price(period="1y")
 gld_df = fetch_gld_akshare(days=250)
 cot_df = fetch_cftc_gold_cot(weeks=52)
-info = generate_commentary(gld_df, cot_df)
+info = generate_commentary(price_df, gld_df, cot_df)
 
-start_date = max(gld_df["Date"].min(), cot_df["Date"].min())
+start_date = max(price_df["Date"].min(), gld_df["Date"].min(), cot_df["Date"].min())
+px_plot = price_df[price_df["Date"] >= start_date].copy()
 gld_plot = gld_df[gld_df["Date"] >= start_date].copy()
 cot_plot = cot_df[cot_df["Date"] >= start_date].copy()
 
 fig = make_subplots(
-    rows=3, cols=1,
+    rows=4, cols=1,
     shared_xaxes=True,
-    vertical_spacing=0.06,
-    row_heights=[0.50, 0.25, 0.25],
+    vertical_spacing=0.05,
+    row_heights=[0.32, 0.34, 0.17, 0.17],
     specs=[
+        [{"secondary_y": False}],
         [{"secondary_y": True}],
         [{"secondary_y": False}],
         [{"secondary_y": False}]
     ],
     subplot_titles=(
+        f"COMEX 黃金期貨 (GC=F) 收盤價：{info['gold_px']:,.1f} 美元（20MA：{info['gold_ma20']:,.1f}）",
         f"SPDR GLD 總持倉 ({info['gld_tonnes']:,.2f} 噸) vs CFTC 管理基金淨多頭 ({int(info['mm_net']):,} 口)",
         "SPDR GLD 每日持倉增減（公噸）",
         "CFTC 管理基金每週淨倉位變化（口）"
     )
 )
 
+# --- 第 1 層：GC=F 金價與 20MA ---
+fig.add_trace(
+    go.Scatter(
+        x=px_plot["Date"], y=px_plot["Close"],
+        name="COMEX 金價 (GC=F)", mode="lines",
+        line=dict(color="#F8FAFC", width=2.2),
+        hovertemplate="GC=F 金價: $%{y:,.1f}<extra></extra>"
+    ),
+    row=1, col=1
+)
+fig.add_trace(
+    go.Scatter(
+        x=px_plot["Date"], y=px_plot["MA20"],
+        name="20日均線 (MA20)", mode="lines",
+        line=dict(color="#FF9800", width=1.4, dash="dot"),
+        hovertemplate="20MA: $%{y:,.1f}<extra></extra>"
+    ),
+    row=1, col=1
+)
+
+# --- 第 2 層：GLD 總持倉 vs COT 淨多頭 ---
 fig.add_trace(
     go.Scatter(
         x=gld_plot["Date"], y=gld_plot["GLD_Tonnes"],
@@ -172,9 +227,8 @@ fig.add_trace(
         line=dict(color="#D4AF37", width=2.5),
         hovertemplate="GLD 持倉: %{y:.2f} 噸<extra></extra>"
     ),
-    row=1, col=1, secondary_y=False
+    row=2, col=1, secondary_y=False
 )
-
 fig.add_trace(
     go.Scatter(
         x=cot_plot["Date"], y=cot_plot["MM_Net"],
@@ -182,9 +236,10 @@ fig.add_trace(
         line=dict(color="#29B6F6", width=2), marker=dict(size=5),
         hovertemplate="COT 淨多頭: %{y:,.0f} 口<extra></extra>"
     ),
-    row=1, col=1, secondary_y=True
+    row=2, col=1, secondary_y=True
 )
 
+# --- 第 3 層：GLD 每日增減（綠增紅減） ---
 gld_colors = ["#26A69A" if x >= 0 else "#EF5350" for x in gld_plot["GLD_Daily_Chg"].fillna(0)]
 fig.add_trace(
     go.Bar(
@@ -192,9 +247,10 @@ fig.add_trace(
         name="GLD 單日增減 (噸)", marker_color=gld_colors,
         hovertemplate="GLD 單日變化: %{y:+.2f} 噸<extra></extra>"
     ),
-    row=2, col=1
+    row=3, col=1
 )
 
+# --- 第 4 層：CFTC 每週變化（綠增紅減） ---
 cot_colors = ["#26A69A" if x >= 0 else "#EF5350" for x in cot_plot["MM_WoW_Chg"].fillna(0)]
 fig.add_trace(
     go.Bar(
@@ -202,17 +258,17 @@ fig.add_trace(
         name="COT 週變化 (口)", marker_color=cot_colors,
         hovertemplate="COT 週變化: %{y:+,.0f} 口<extra></extra>"
     ),
-    row=3, col=1
+    row=4, col=1
 )
 
 fig.update_layout(
     template="plotly_dark",
     paper_bgcolor="#121417",
     plot_bgcolor="#121417",
-    height=760,
+    height=960,
     hovermode="x unified",
     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-    margin=dict(l=60, r=60, t=50, b=40)
+    margin=dict(l=60, r=60, t=55, b=40)
 )
 
 fig.update_xaxes(
@@ -228,15 +284,16 @@ fig.update_xaxes(
     row=1, col=1
 )
 
-fig.update_yaxes(title_text="GLD (公噸)", color="#D4AF37", row=1, col=1, secondary_y=False)
-fig.update_yaxes(title_text="COT 淨多頭 (口)", color="#29B6F6", row=1, col=1, secondary_y=True)
-fig.update_yaxes(title_text="單日增減 (噸)", row=2, col=1)
-fig.update_yaxes(title_text="週變化 (口)", row=3, col=1)
+fig.update_yaxes(title_text="金價 (USD)", color="#F8FAFC", row=1, col=1)
+fig.update_yaxes(title_text="GLD (公噸)", color="#D4AF37", row=2, col=1, secondary_y=False)
+fig.update_yaxes(title_text="COT 淨多頭 (口)", color="#29B6F6", row=2, col=1, secondary_y=True)
+fig.update_yaxes(title_text="單日增減 (噸)", row=3, col=1)
+fig.update_yaxes(title_text="週變化 (口)", row=4, col=1)
 
 chart_html = fig.to_html(full_html=False, include_plotlyjs="cdn")
 
 # ==========================================
-# 6. 建立圖表二：各國央行近 12 個月黃金淨增減排行（綠增紅減）
+# 7. 建立圖表二：各國央行近 12 個月黃金淨增減排行
 # ==========================================
 cb_df = pd.DataFrame(CB_DATA).sort_values("change_t", ascending=True)
 cb_colors = ["#26A69A" if x >= 0 else "#EF5350" for x in cb_df["change_t"]]
@@ -271,7 +328,7 @@ cb_fig.update_layout(
 cb_chart_html = cb_fig.to_html(full_html=False, include_plotlyjs=False)
 
 # ==========================================
-# 7. 組合完整 HTML 網頁
+# 8. 組合完整 HTML 網頁
 # ==========================================
 def val_color(v):
     return "#26A69A" if v >= 0 else "#EF5350"
@@ -281,7 +338,7 @@ html_content = f"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>黃金機構與央行籌碼監控儀表板</title>
+  <title>黃金價量與機構籌碼監控儀表板</title>
   <style>
     body {{
       margin: 0;
@@ -314,7 +371,7 @@ html_content = f"""<!DOCTYPE html>
     }}
     .kpi-grid {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 14px;
       margin-bottom: 18px;
     }}
@@ -330,7 +387,7 @@ html_content = f"""<!DOCTYPE html>
       margin-bottom: 6px;
     }}
     .kpi-value {{
-      font-size: 22px;
+      font-size: 21px;
       font-weight: 700;
     }}
     .kpi-sub {{
@@ -387,11 +444,16 @@ html_content = f"""<!DOCTYPE html>
 <body>
   <div class="container">
     <div class="header">
-      <h1>黃金機構與央行籌碼監控儀表板 (GLD + COT + 央行)</h1>
-      <div class="update-time">GLD：{info['gld_date']} ｜ COT：{info['cot_date']} ｜ 央行：{CB_LAST_UPDATED}</div>
+      <h1>黃金價量與機構籌碼監控儀表板 (GC=F + GLD + COT + 央行)</h1>
+      <div class="update-time">金價：{info['px_date']} ｜ GLD：{info['gld_date']} ｜ COT：{info['cot_date']}</div>
     </div>
 
     <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">COMEX 黃金期貨 (GC=F)</div>
+        <div class="kpi-value" style="color: #F8FAFC;">${info['gold_px']:,.1f}</div>
+        <div class="kpi-sub" style="color: {val_color(info['gold_pct'])};">單日 {info['gold_pct']:+.2f}% ｜ 20MA ${info['gold_ma20']:,.1f}</div>
+      </div>
       <div class="kpi-card">
         <div class="kpi-label">SPDR GLD 總持倉</div>
         <div class="kpi-value" style="color: #D4AF37;">{info['gld_tonnes']:,.2f} 噸</div>
@@ -403,7 +465,7 @@ html_content = f"""<!DOCTYPE html>
         <div class="kpi-sub" style="color: {val_color(info['mm_wow'])};">單週 {int(info['mm_wow']):+,} 口</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">COMEX 黃金總未平倉量 (OI)</div>
+        <div class="kpi-label">COMEX 總未平倉量 (OI)</div>
         <div class="kpi-value">{int(info['oi_total']):,} 口</div>
         <div class="kpi-sub" style="color: {val_color(info['oi_wow'])};">單週 {int(info['oi_wow']):+,} 口</div>
       </div>
@@ -444,4 +506,4 @@ output_file = "public/index.html"
 with open(output_file, "w", encoding="utf-8") as f:
     f.write(html_content)
 
-print(f"已成功匯出含央行購金數據的互動式網頁：{output_file}")
+print(f"已成功匯出含金價線的互動式網頁：{output_file}")
