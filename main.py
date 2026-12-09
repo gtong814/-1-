@@ -7,10 +7,10 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 # ==========================================
-# 1. 抓取 COMEX 黃金期貨價格 (yfinance: GC=F)
+# 1. 通用 yfinance 抓取函式
 # ==========================================
-def fetch_gold_price(period="1y"):
-    df = yf.download("GC=F", period=period, interval="1d", auto_adjust=False, progress=False)
+def fetch_yf_series(ticker, period="1y"):
+    df = yf.download(ticker, period=period, interval="1d", auto_adjust=False, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df.reset_index()
@@ -22,6 +22,14 @@ def fetch_gold_price(period="1y"):
     out = out.dropna().sort_values("Date").drop_duplicates("Date").reset_index(drop=True)
     out["Pct_Chg"] = out["Close"].pct_change() * 100
     out["MA20"] = out["Close"].rolling(20).mean()
+    return out
+
+def fetch_gdx_gld_ratio(period="1y"):
+    gdx = fetch_yf_series("GDX", period)[["Date", "Close"]].rename(columns={"Close": "GDX"})
+    gld = fetch_yf_series("GLD", period)[["Date", "Close"]].rename(columns={"Close": "GLD"})
+    out = pd.merge(gdx, gld, on="Date", how="inner").sort_values("Date").reset_index(drop=True)
+    out["Ratio"] = out["GDX"] / out["GLD"]
+    out["MA20"] = out["Ratio"].rolling(20).mean()
     return out
 
 # ==========================================
@@ -71,7 +79,7 @@ def fetch_cftc_gold_cot(weeks=52):
     return out
 
 # ==========================================
-# 4. 各國央行黃金增減數據（來源：IMF / WGC / 人行，按月維護）
+# 4. 各國央行黃金增減數據（來源：IMF / WGC / 人行）
 # ==========================================
 CB_LAST_UPDATED = "2026-12（統計至 2026 Q3–11 月）"
 CB_GLOBAL_NET_12M = 332.0
@@ -91,46 +99,68 @@ CB_DATA = [
 ]
 
 # ==========================================
-# 5. 自動生成倉位與價量評論
+# 5. 計算 0–5 分環境評分與倉位評論
 # ==========================================
-def generate_commentary(price_df, gld_df, cot_df):
-    latest_px = price_df.iloc[-1]
-    latest_gld = gld_df.iloc[-1]
-    latest_cot = cot_df.iloc[-1]
+def build_analysis(price_df, dxy_df, tnx_df, ratio_df, gld_df, cot_df):
+    px = price_df.iloc[-1]
+    dxy = dxy_df.iloc[-1]
+    tnx = tnx_df.iloc[-1]
+    rat = ratio_df.iloc[-1]
+    gld = gld_df.iloc[-1]
+    cot = cot_df.iloc[-1]
 
-    gold_px = latest_px["Close"]
-    gold_pct = latest_px["Pct_Chg"] if pd.notna(latest_px["Pct_Chg"]) else 0.0
-    gold_ma20 = latest_px["MA20"] if pd.notna(latest_px["MA20"]) else gold_px
-    px_date = latest_px["Date"].strftime("%Y-%m-%d")
-    px_trend = "站穩 20 日均線上方" if gold_px >= gold_ma20 else "位於 20 日均線下方"
+    gold_px = px["Close"]
+    gold_ma20 = px["MA20"] if pd.notna(px["MA20"]) else gold_px
+    gold_pct = px["Pct_Chg"] if pd.notna(px["Pct_Chg"]) else 0.0
 
-    gld_tonnes = latest_gld["GLD_Tonnes"]
-    gld_1d = latest_gld["GLD_Daily_Chg"] if pd.notna(latest_gld["GLD_Daily_Chg"]) else 0.0
-    gld_5d = latest_gld["GLD_5D_Chg"] if pd.notna(latest_gld["GLD_5D_Chg"]) else 0.0
-    gld_date = latest_gld["Date"].strftime("%Y-%m-%d")
+    dxy_val = dxy["Close"]
+    dxy_ma20 = dxy["MA20"] if pd.notna(dxy["MA20"]) else dxy_val
 
-    mm_net = latest_cot["MM_Net"]
-    mm_wow = latest_cot["MM_WoW_Chg"] if pd.notna(latest_cot["MM_WoW_Chg"]) else 0.0
-    oi_total = latest_cot["Open_Interest"]
-    oi_wow = latest_cot["OI_WoW_Chg"] if pd.notna(latest_cot["OI_WoW_Chg"]) else 0.0
-    cot_date = latest_cot["Date"].strftime("%Y-%m-%d")
+    tnx_val = tnx["Close"]
+    tnx_ma20 = tnx["MA20"] if pd.notna(tnx["MA20"]) else tnx_val
 
-    if gld_5d >= 0 and mm_wow >= 0:
-        regime_tag = "期現同步加倉（多頭共振）"
-        tag_color = "#26A69A"
-        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），中長線實物 ETF 與期貨管理基金同步增倉，資金方向一致，屬於健康推升格局。"
-    elif gld_5d >= 0 and mm_wow < 0:
-        regime_tag = "期貨減倉、實物低接（籌碼分化）"
-        tag_color = "#FFB300"
-        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），期貨投機資金主動降溫減倉，但實物 ETF 近 5 日錄得淨流入，顯示回調區間具備承接力道。"
-    elif gld_5d < 0 and mm_wow >= 0:
-        regime_tag = "期貨獨強、實物未跟進（過熱警戒）"
-        tag_color = "#FF7043"
-        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），近期動能主要由期貨槓桿資金推動，實物 ETF 反呈流出，需留意短線擁擠度過高引發的回吐。"
+    rat_val = rat["Ratio"]
+    rat_ma20 = rat["MA20"] if pd.notna(rat["MA20"]) else rat_val
+
+    gld_tonnes = gld["GLD_Tonnes"]
+    gld_1d = gld["GLD_Daily_Chg"] if pd.notna(gld["GLD_Daily_Chg"]) else 0.0
+    gld_5d = gld["GLD_5D_Chg"] if pd.notna(gld["GLD_5D_Chg"]) else 0.0
+
+    mm_net = cot["MM_Net"]
+    mm_wow = cot["MM_WoW_Chg"] if pd.notna(cot["MM_WoW_Chg"]) else 0.0
+    oi_total = cot["Open_Interest"]
+    oi_wow = cot["OI_WoW_Chg"] if pd.notna(cot["OI_WoW_Chg"]) else 0.0
+
+    # --- 0–5 分環境評分 ---
+    checks = [
+        {"name": "金價趨勢", "passed": bool(gold_px >= gold_ma20), "desc": f"GC=F ${gold_px:,.1f} {'≥' if gold_px >= gold_ma20 else '<'} 20MA ${gold_ma20:,.1f}"},
+        {"name": "美元順風", "passed": bool(dxy_val <= dxy_ma20), "desc": f"DXY {dxy_val:.2f} {'≤' if dxy_val <= dxy_ma20 else '>'} 20MA {dxy_ma20:.2f}"},
+        {"name": "美債息順風", "passed": bool(tnx_val <= tnx_ma20), "desc": f"10Y {tnx_val:.2f}% {'≤' if tnx_val <= tnx_ma20 else '>'} 20MA {tnx_ma20:.2f}%"},
+        {"name": "實物資金", "passed": bool(gld_5d >= 0), "desc": f"GLD 近 5 日 {gld_5d:+.2f} 噸"},
+        {"name": "礦股領先", "passed": bool(rat_val >= rat_ma20), "desc": f"GDX/GLD {rat_val:.4f} {'≥' if rat_val >= rat_ma20 else '<'} 20MA {rat_ma20:.4f}"},
+    ]
+    score = sum(1 for c in checks if c["passed"])
+
+    if score >= 4:
+        signal_label, signal_color = "綠燈：順風偏多", "#26A69A"
+    elif score == 3:
+        signal_label, signal_color = "黃燈：中性震盪", "#FFB300"
     else:
-        regime_tag = "期現同步減倉（資金撤離）"
-        tag_color = "#EF5350"
-        summary = f"金價最新報 {gold_px:,.1f} 美元（{px_trend}），實物 ETF 與期貨管理基金同步縮減多頭部位，短線走勢易受壓制。"
+        signal_label, signal_color = "紅燈：逆風保守", "#EF5350"
+
+    # --- 期現籌碼評論 ---
+    if gld_5d >= 0 and mm_wow >= 0:
+        regime_tag, tag_color = "期現同步加倉（多頭共振）", "#26A69A"
+        summary = f"目前環境評分 {score}/5（{signal_label}）。中長線實物 ETF 與期貨管理基金同步增倉，資金方向一致，屬於健康推升格局。"
+    elif gld_5d >= 0 and mm_wow < 0:
+        regime_tag, tag_color = "期貨減倉、實物低接（籌碼分化）", "#FFB300"
+        summary = f"目前環境評分 {score}/5（{signal_label}）。期貨投機資金主動降溫減倉，但實物 ETF 近 5 日錄得淨流入，顯示回調區間具備承接力道。"
+    elif gld_5d < 0 and mm_wow >= 0:
+        regime_tag, tag_color = "期貨獨強、實物未跟進（過熱警戒）", "#FF7043"
+        summary = f"目前環境評分 {score}/5（{signal_label}）。近期動能主要由期貨槓桿資金推動，實物 ETF 反呈流出，需留意短線擁擠度過高引發的回吐。"
+    else:
+        regime_tag, tag_color = "期現同步減倉（資金撤離）", "#EF5350"
+        summary = f"目前環境評分 {score}/5（{signal_label}）。實物 ETF 與期貨管理基金同步縮減多頭部位，短線走勢易受壓制。"
 
     if mm_wow < 0 and oi_wow < 0:
         cot_detail = f"管理基金淨多頭單週減少 {abs(mm_wow):,.0f} 口，且總未平倉量同步收縮 {abs(oi_wow):,.0f} 口，偏向「多頭獲利了結／防禦性去槓桿」，而非空頭大舉壓盤。"
@@ -141,136 +171,76 @@ def generate_commentary(price_df, gld_df, cot_df):
     else:
         cot_detail = f"管理基金淨多頭單週增加 {mm_wow:,.0f} 口，但總未平倉量縮減 {abs(oi_wow):,.0f} 口，多頭回升主要由「空頭回補」所帶動。"
 
+    gld_date = gld["Date"].strftime("%Y-%m-%d")
+    cot_date = cot["Date"].strftime("%Y-%m-%d")
+    px_date = px["Date"].strftime("%Y-%m-%d")
     gld_trend = "淨流入" if gld_5d >= 0 else "淨流出"
-    gld_detail = f"截至 {gld_date}，SPDR GLD 總持倉為 {gld_tonnes:,.2f} 公噸（最新單日 {gld_1d:+.2f} 噸，近 5 個交易日累計{gld_trend} {abs(gld_5d):.2f} 噸）。"
-    cb_detail = f"據 IMF 與世界黃金協會統計，近 12 個月全球央行淨增持 {CB_GLOBAL_NET_12M:+.0f} 公噸；以波蘭（+159 噸）與中國（連增 25 個月）為主力買盤，俄羅斯（-71.5 噸）為主要賣方。"
 
     return {
-        "regime_tag": regime_tag,
-        "tag_color": tag_color,
-        "summary": summary,
-        "gld_detail": gld_detail,
+        "score": score, "checks": checks,
+        "signal_label": signal_label, "signal_color": signal_color,
+        "regime_tag": regime_tag, "tag_color": tag_color, "summary": summary,
+        "gld_detail": f"截至 {gld_date}，SPDR GLD 總持倉 {gld_tonnes:,.2f} 公噸（單日 {gld_1d:+.2f} 噸，近 5 日累計{gld_trend} {abs(gld_5d):.2f} 噸）。",
         "cot_detail": f"截至 {cot_date}，{cot_detail}",
-        "cb_detail": cb_detail,
-        "gold_px": gold_px,
-        "gold_pct": gold_pct,
-        "gold_ma20": gold_ma20,
-        "px_date": px_date,
-        "gld_tonnes": gld_tonnes,
-        "gld_1d": gld_1d,
-        "gld_5d": gld_5d,
-        "gld_date": gld_date,
-        "mm_net": mm_net,
-        "mm_wow": mm_wow,
-        "oi_total": oi_total,
-        "oi_wow": oi_wow,
-        "cot_date": cot_date,
+        "cb_detail": f"據 IMF 與世界黃金協會統計，近 12 個月全球央行淨增持 {CB_GLOBAL_NET_12M:+.0f} 公噸；以波蘭（+159 噸）與中國（連增 25 個月）為主力買盤，俄羅斯（-71.5 噸）為主要賣方。",
+        "gold_px": gold_px, "gold_pct": gold_pct, "gold_ma20": gold_ma20, "px_date": px_date,
+        "dxy_val": dxy_val, "tnx_val": tnx_val, "rat_val": rat_val,
+        "gld_tonnes": gld_tonnes, "gld_1d": gld_1d, "gld_5d": gld_5d, "gld_date": gld_date,
+        "mm_net": mm_net, "mm_wow": mm_wow, "oi_total": oi_total, "oi_wow": oi_wow, "cot_date": cot_date,
     }
 
 # ==========================================
-# 6. 建立圖表一：四層互動圖（金價 + GLD/COT + 柱狀圖）
+# 6. 抓取所有數據
 # ==========================================
-price_df = fetch_gold_price(period="1y")
+price_df = fetch_yf_series("GC=F", period="1y")
+dxy_df = fetch_yf_series("DX-Y.NYB", period="1y")
+tnx_df = fetch_yf_series("^TNX", period="1y")
+ratio_df = fetch_gdx_gld_ratio(period="1y")
 gld_df = fetch_gld_akshare(days=250)
 cot_df = fetch_cftc_gold_cot(weeks=52)
-info = generate_commentary(price_df, gld_df, cot_df)
+
+info = build_analysis(price_df, dxy_df, tnx_df, ratio_df, gld_df, cot_df)
 
 start_date = max(price_df["Date"].min(), gld_df["Date"].min(), cot_df["Date"].min())
-px_plot = price_df[price_df["Date"] >= start_date].copy()
-gld_plot = gld_df[gld_df["Date"] >= start_date].copy()
-cot_plot = cot_df[cot_df["Date"] >= start_date].copy()
+px_plot = price_df[price_df["Date"] >= start_date]
+dxy_plot = dxy_df[dxy_df["Date"] >= start_date]
+tnx_plot = tnx_df[tnx_df["Date"] >= start_date]
+rat_plot = ratio_df[ratio_df["Date"] >= start_date]
+gld_plot = gld_df[gld_df["Date"] >= start_date]
+cot_plot = cot_df[cot_df["Date"] >= start_date]
 
+# ==========================================
+# 7. 圖表一：金價 + GLD/COT 四層互動圖
+# ==========================================
 fig = make_subplots(
-    rows=4, cols=1,
-    shared_xaxes=True,
-    vertical_spacing=0.05,
+    rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.05,
     row_heights=[0.32, 0.34, 0.17, 0.17],
-    specs=[
-        [{"secondary_y": False}],
-        [{"secondary_y": True}],
-        [{"secondary_y": False}],
-        [{"secondary_y": False}]
-    ],
+    specs=[[{"secondary_y": False}], [{"secondary_y": True}], [{"secondary_y": False}], [{"secondary_y": False}]],
     subplot_titles=(
-        f"COMEX 黃金期貨 (GC=F) 收盤價：{info['gold_px']:,.1f} 美元（20MA：{info['gold_ma20']:,.1f}）",
+        f"COMEX 黃金期貨 (GC=F) 收盤價：${info['gold_px']:,.1f}（20MA：${info['gold_ma20']:,.1f}）",
         f"SPDR GLD 總持倉 ({info['gld_tonnes']:,.2f} 噸) vs CFTC 管理基金淨多頭 ({int(info['mm_net']):,} 口)",
         "SPDR GLD 每日持倉增減（公噸）",
         "CFTC 管理基金每週淨倉位變化（口）"
     )
 )
 
-# --- 第 1 層：GC=F 金價與 20MA ---
-fig.add_trace(
-    go.Scatter(
-        x=px_plot["Date"], y=px_plot["Close"],
-        name="COMEX 金價 (GC=F)", mode="lines",
-        line=dict(color="#F8FAFC", width=2.2),
-        hovertemplate="GC=F 金價: $%{y:,.1f}<extra></extra>"
-    ),
-    row=1, col=1
-)
-fig.add_trace(
-    go.Scatter(
-        x=px_plot["Date"], y=px_plot["MA20"],
-        name="20日均線 (MA20)", mode="lines",
-        line=dict(color="#FF9800", width=1.4, dash="dot"),
-        hovertemplate="20MA: $%{y:,.1f}<extra></extra>"
-    ),
-    row=1, col=1
-)
+fig.add_trace(go.Scatter(x=px_plot["Date"], y=px_plot["Close"], name="COMEX 金價 (GC=F)", mode="lines", line=dict(color="#F8FAFC", width=2.2), hovertemplate="GC=F: $%{y:,.1f}<extra></extra>"), row=1, col=1)
+fig.add_trace(go.Scatter(x=px_plot["Date"], y=px_plot["MA20"], name="金價 20MA", mode="lines", line=dict(color="#FF9800", width=1.4, dash="dot"), hovertemplate="20MA: $%{y:,.1f}<extra></extra>"), row=1, col=1)
+fig.add_trace(go.Scatter(x=gld_plot["Date"], y=gld_plot["GLD_Tonnes"], name="SPDR GLD (噸)", mode="lines", line=dict(color="#D4AF37", width=2.5), hovertemplate="GLD: %{y:.2f} 噸<extra></extra>"), row=2, col=1, secondary_y=False)
+fig.add_trace(go.Scatter(x=cot_plot["Date"], y=cot_plot["MM_Net"], name="CFTC 淨多頭 (口)", mode="lines+markers", line=dict(color="#29B6F6", width=2), marker=dict(size=5), hovertemplate="COT: %{y:,.0f} 口<extra></extra>"), row=2, col=1, secondary_y=True)
 
-# --- 第 2 層：GLD 總持倉 vs COT 淨多頭 ---
-fig.add_trace(
-    go.Scatter(
-        x=gld_plot["Date"], y=gld_plot["GLD_Tonnes"],
-        name="SPDR GLD 持倉 (噸)", mode="lines",
-        line=dict(color="#D4AF37", width=2.5),
-        hovertemplate="GLD 持倉: %{y:.2f} 噸<extra></extra>"
-    ),
-    row=2, col=1, secondary_y=False
-)
-fig.add_trace(
-    go.Scatter(
-        x=cot_plot["Date"], y=cot_plot["MM_Net"],
-        name="CFTC 管理基金淨多頭 (口)", mode="lines+markers",
-        line=dict(color="#29B6F6", width=2), marker=dict(size=5),
-        hovertemplate="COT 淨多頭: %{y:,.0f} 口<extra></extra>"
-    ),
-    row=2, col=1, secondary_y=True
-)
-
-# --- 第 3 層：GLD 每日增減（綠增紅減） ---
 gld_colors = ["#26A69A" if x >= 0 else "#EF5350" for x in gld_plot["GLD_Daily_Chg"].fillna(0)]
-fig.add_trace(
-    go.Bar(
-        x=gld_plot["Date"], y=gld_plot["GLD_Daily_Chg"],
-        name="GLD 單日增減 (噸)", marker_color=gld_colors,
-        hovertemplate="GLD 單日變化: %{y:+.2f} 噸<extra></extra>"
-    ),
-    row=3, col=1
-)
+fig.add_trace(go.Bar(x=gld_plot["Date"], y=gld_plot["GLD_Daily_Chg"], name="GLD 單日增減", marker_color=gld_colors, hovertemplate="GLD 單日: %{y:+.2f} 噸<extra></extra>"), row=3, col=1)
 
-# --- 第 4 層：CFTC 每週變化（綠增紅減） ---
 cot_colors = ["#26A69A" if x >= 0 else "#EF5350" for x in cot_plot["MM_WoW_Chg"].fillna(0)]
-fig.add_trace(
-    go.Bar(
-        x=cot_plot["Date"], y=cot_plot["MM_WoW_Chg"],
-        name="COT 週變化 (口)", marker_color=cot_colors,
-        hovertemplate="COT 週變化: %{y:+,.0f} 口<extra></extra>"
-    ),
-    row=4, col=1
-)
+fig.add_trace(go.Bar(x=cot_plot["Date"], y=cot_plot["MM_WoW_Chg"], name="COT 週變化", marker_color=cot_colors, hovertemplate="COT 週變化: %{y:+,.0f} 口<extra></extra>"), row=4, col=1)
 
 fig.update_layout(
-    template="plotly_dark",
-    paper_bgcolor="#121417",
-    plot_bgcolor="#121417",
-    height=960,
-    hovermode="x unified",
+    template="plotly_dark", paper_bgcolor="#121417", plot_bgcolor="#121417",
+    height=940, hovermode="x unified",
     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     margin=dict(l=60, r=60, t=55, b=40)
 )
-
 fig.update_xaxes(
     rangeselector=dict(
         buttons=[
@@ -283,7 +253,6 @@ fig.update_xaxes(
     ),
     row=1, col=1
 )
-
 fig.update_yaxes(title_text="金價 (USD)", color="#F8FAFC", row=1, col=1)
 fig.update_yaxes(title_text="GLD (公噸)", color="#D4AF37", row=2, col=1, secondary_y=False)
 fig.update_yaxes(title_text="COT 淨多頭 (口)", color="#29B6F6", row=2, col=1, secondary_y=True)
@@ -293,159 +262,161 @@ fig.update_yaxes(title_text="週變化 (口)", row=4, col=1)
 chart_html = fig.to_html(full_html=False, include_plotlyjs="cdn")
 
 # ==========================================
-# 7. 建立圖表二：各國央行近 12 個月黃金淨增減排行
+# 8. 圖表二：宏觀定價錨 (DXY / ^TNX) 與領先比率 (GDX / GLD)
+# ==========================================
+macro_fig = make_subplots(
+    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10,
+    row_heights=[0.52, 0.48],
+    specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
+    subplot_titles=(
+        f"宏觀定價錨：美元指數 DXY ({info['dxy_val']:.2f}) vs 美國 10 年債息 ({info['tnx_val']:.2f}%)",
+        f"領先比率：金礦股相對金價 GDX / GLD ({info['rat_val']:.4f}) 與 20MA"
+    )
+)
+
+macro_fig.add_trace(go.Scatter(x=dxy_plot["Date"], y=dxy_plot["Close"], name="美元指數 (DXY)", mode="lines", line=dict(color="#AB47BC", width=2), hovertemplate="DXY: %{y:.2f}<extra></extra>"), row=1, col=1, secondary_y=False)
+macro_fig.add_trace(go.Scatter(x=tnx_plot["Date"], y=tnx_plot["Close"], name="10年美債息 (^TNX)", mode="lines", line=dict(color="#EF5350", width=2), hovertemplate="10Y Yield: %{y:.2f}%<extra></extra>"), row=1, col=1, secondary_y=True)
+
+macro_fig.add_trace(go.Scatter(x=rat_plot["Date"], y=rat_plot["Ratio"], name="GDX / GLD 比率", mode="lines", line=dict(color="#26A69A", width=2.2), hovertemplate="GDX/GLD: %{y:.4f}<extra></extra>"), row=2, col=1)
+macro_fig.add_trace(go.Scatter(x=rat_plot["Date"], y=rat_plot["MA20"], name="比率 20MA", mode="lines", line=dict(color="#FF9800", width=1.4, dash="dot"), hovertemplate="20MA: %{y:.4f}<extra></extra>"), row=2, col=1)
+
+macro_fig.update_layout(
+    template="plotly_dark", paper_bgcolor="#121417", plot_bgcolor="#121417",
+    height=560, hovermode="x unified",
+    legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1),
+    margin=dict(l=60, r=60, t=55, b=40)
+)
+macro_fig.update_yaxes(title_text="DXY", color="#AB47BC", row=1, col=1, secondary_y=False)
+macro_fig.update_yaxes(title_text="10Y 殖利率 (%)", color="#EF5350", row=1, col=1, secondary_y=True)
+macro_fig.update_yaxes(title_text="GDX / GLD", color="#26A69A", row=2, col=1)
+
+macro_chart_html = macro_fig.to_html(full_html=False, include_plotlyjs=False)
+
+# ==========================================
+# 9. 圖表三：各國央行近 12 個月黃金淨增減排行
 # ==========================================
 cb_df = pd.DataFrame(CB_DATA).sort_values("change_t", ascending=True)
 cb_colors = ["#26A69A" if x >= 0 else "#EF5350" for x in cb_df["change_t"]]
 
 cb_fig = go.Figure(
     go.Bar(
-        x=cb_df["change_t"],
-        y=cb_df["country"],
-        orientation="h",
-        marker_color=cb_colors,
-        text=[f"{x:+.1f} 噸" for x in cb_df["change_t"]],
-        textposition="outside",
-        customdata=cb_df[["total_t", "note"]],
+        x=cb_df["change_t"], y=cb_df["country"], orientation="h",
+        marker_color=cb_colors, text=[f"{x:+.1f} 噸" for x in cb_df["change_t"]],
+        textposition="outside", customdata=cb_df[["total_t", "note"]],
         hovertemplate="<b>%{y}</b><br>近 12 個月變動：%{x:+.1f} 噸<br>目前總儲備：%{customdata[0]:,.1f} 噸<br>備註：%{customdata[1]}<extra></extra>"
     )
 )
-
 cb_fig.update_layout(
-    title=dict(
-        text=f"主要國家央行近 12 個月黃金淨增減（公噸）｜更新：{CB_LAST_UPDATED}",
-        font=dict(size=16, color="#EAECEF")
-    ),
-    template="plotly_dark",
-    paper_bgcolor="#121417",
-    plot_bgcolor="#121417",
-    height=460,
-    xaxis=dict(title="淨增減（公噸）", zeroline=True, zerolinecolor="#848E9C", range=[-100, 195]),
-    yaxis=dict(title=""),
-    margin=dict(l=150, r=60, t=55, b=45)
+    title=dict(text=f"主要國家央行近 12 個月黃金淨增減（公噸）｜更新：{CB_LAST_UPDATED}", font=dict(size=16, color="#EAECEF")),
+    template="plotly_dark", paper_bgcolor="#121417", plot_bgcolor="#121417",
+    height=460, xaxis=dict(title="淨增減（公噸）", zeroline=True, zerolinecolor="#848E9C", range=[-100, 195]),
+    yaxis=dict(title=""), margin=dict(l=150, r=60, t=55, b=45)
 )
-
 cb_chart_html = cb_fig.to_html(full_html=False, include_plotlyjs=False)
 
 # ==========================================
-# 8. 組合完整 HTML 網頁
+# 10. 組合完整 HTML 網頁
 # ==========================================
 def val_color(v):
     return "#26A69A" if v >= 0 else "#EF5350"
+
+checks_html = ""
+for c in info["checks"]:
+    icon = "●"
+    c_col = "#26A69A" if c["passed"] else "#EF5350"
+    status_txt = "順風 (+1)" if c["passed"] else "逆風 (0)"
+    checks_html += f"""
+    <div class="check-item">
+      <div class="check-top">
+        <span style="color:{c_col}; font-weight:700;">{icon} {c['name']}</span>
+        <span style="color:{c_col}; font-size:12px;">{status_txt}</span>
+      </div>
+      <div class="check-desc">{c['desc']}</div>
+    </div>
+    """
 
 html_content = f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>黃金價量與機構籌碼監控儀表板</title>
+  <title>黃金全景監控儀表板</title>
   <style>
     body {{
-      margin: 0;
-      padding: 20px;
-      background-color: #0B0E11;
-      color: #EAECEF;
+      margin: 0; padding: 20px; background-color: #0B0E11; color: #EAECEF;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
     }}
-    .container {{
-      max-width: 1280px;
-      margin: 0 auto;
-    }}
+    .container {{ max-width: 1280px; margin: 0 auto; }}
     .header {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      margin-bottom: 18px;
-      border-bottom: 1px solid #2B3139;
-      padding-bottom: 12px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+      margin-bottom: 18px; border-bottom: 1px solid #2B3139; padding-bottom: 12px;
     }}
-    .header h1 {{
-      margin: 0;
-      font-size: 24px;
-      color: #D4AF37;
+    .header h1 {{ margin: 0; font-size: 24px; color: #D4AF37; }}
+    .update-time {{ font-size: 13px; color: #848E9C; }}
+    .score-panel {{
+      background: #161A1E; border: 1px solid {info['signal_color']}66;
+      border-radius: 8px; padding: 16px 20px; margin-bottom: 18px;
     }}
-    .update-time {{
-      font-size: 13px;
-      color: #848E9C;
+    .score-header {{
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      margin-bottom: 14px;
     }}
+    .score-title {{ font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 12px; }}
+    .score-num {{ font-size: 28px; color: {info['signal_color']}; }}
+    .signal-pill {{
+      background: {info['signal_color']}22; color: {info['signal_color']};
+      border: 1px solid {info['signal_color']}; padding: 4px 12px;
+      border-radius: 999px; font-size: 14px; font-weight: 700;
+    }}
+    .checks-grid {{
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;
+    }}
+    .check-item {{
+      background: #0F1317; border: 1px solid #2B3139; border-radius: 6px; padding: 10px 12px;
+    }}
+    .check-top {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 14px; }}
+    .check-desc {{ font-size: 12.5px; color: #94A3B8; }}
     .kpi-grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 14px;
-      margin-bottom: 18px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px;
     }}
-    .kpi-card {{
-      background: #161A1E;
-      border: 1px solid #2B3139;
-      border-radius: 8px;
-      padding: 14px 16px;
-    }}
-    .kpi-label {{
-      font-size: 13px;
-      color: #848E9C;
-      margin-bottom: 6px;
-    }}
-    .kpi-value {{
-      font-size: 21px;
-      font-weight: 700;
-    }}
-    .kpi-sub {{
-      font-size: 13px;
-      margin-top: 4px;
-    }}
+    .kpi-card {{ background: #161A1E; border: 1px solid #2B3139; border-radius: 8px; padding: 14px 16px; }}
+    .kpi-label {{ font-size: 13px; color: #848E9C; margin-bottom: 6px; }}
+    .kpi-value {{ font-size: 21px; font-weight: 700; }}
+    .kpi-sub {{ font-size: 13px; margin-top: 4px; }}
     .commentary-box {{
-      background: #161A1E;
-      border-left: 4px solid {info['tag_color']};
-      border-radius: 6px;
-      padding: 16px 20px;
-      margin-bottom: 20px;
-      line-height: 1.65;
+      background: #161A1E; border-left: 4px solid {info['tag_color']};
+      border-radius: 6px; padding: 16px 20px; margin-bottom: 20px; line-height: 1.65;
     }}
-    .commentary-header {{
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 10px;
-      flex-wrap: wrap;
-    }}
-    .commentary-title {{
-      font-size: 17px;
-      font-weight: 700;
-      margin: 0;
-    }}
+    .commentary-header {{ display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }}
+    .commentary-title {{ font-size: 17px; font-weight: 700; margin: 0; }}
     .badge {{
-      background: {info['tag_color']}22;
-      color: {info['tag_color']};
-      border: 1px solid {info['tag_color']};
-      padding: 2px 10px;
-      border-radius: 999px;
-      font-size: 13px;
-      font-weight: 600;
+      background: {info['tag_color']}22; color: {info['tag_color']};
+      border: 1px solid {info['tag_color']}; padding: 2px 10px;
+      border-radius: 999px; font-size: 13px; font-weight: 600;
     }}
-    .commentary-box ul {{
-      margin: 8px 0 0 0;
-      padding-left: 20px;
-      color: #CBD5E1;
-      font-size: 14.5px;
-    }}
-    .commentary-box li {{
-      margin-bottom: 6px;
-    }}
-    .chart-card {{
-      background: #121417;
-      border: 1px solid #2B3139;
-      border-radius: 8px;
-      padding: 12px;
-      margin-bottom: 20px;
-    }}
+    .commentary-box ul {{ margin: 8px 0 0 0; padding-left: 20px; color: #CBD5E1; font-size: 14.5px; }}
+    .commentary-box li {{ margin-bottom: 6px; }}
+    .chart-card {{ background: #121417; border: 1px solid #2B3139; border-radius: 8px; padding: 12px; margin-bottom: 20px; }}
   </style>
 </head>
 <body>
   <div class="container">
     <div class="header">
-      <h1>黃金價量與機構籌碼監控儀表板 (GC=F + GLD + COT + 央行)</h1>
+      <h1>黃金全景監控儀表板（評分燈號 + 籌碼 + 宏觀 + 央行）</h1>
       <div class="update-time">金價：{info['px_date']} ｜ GLD：{info['gld_date']} ｜ COT：{info['cot_date']}</div>
+    </div>
+
+    <div class="score-panel">
+      <div class="score-header">
+        <div class="score-title">
+          <span>黃金環境綜合評分</span>
+          <span class="score-num">{info['score']} / 5</span>
+        </div>
+        <span class="signal-pill">{info['signal_label']}</span>
+      </div>
+      <div class="checks-grid">
+        {checks_html}
+      </div>
     </div>
 
     <div class="kpi-grid">
@@ -489,13 +460,9 @@ html_content = f"""<!DOCTYPE html>
       </ul>
     </div>
 
-    <div class="chart-card">
-      {chart_html}
-    </div>
-
-    <div class="chart-card">
-      {cb_chart_html}
-    </div>
+    <div class="chart-card">{chart_html}</div>
+    <div class="chart-card">{macro_chart_html}</div>
+    <div class="chart-card">{cb_chart_html}</div>
   </div>
 </body>
 </html>
@@ -506,4 +473,4 @@ output_file = "public/index.html"
 with open(output_file, "w", encoding="utf-8") as f:
     f.write(html_content)
 
-print(f"已成功匯出含金價線的互動式網頁：{output_file}")
+print(f"已成功匯出全景黃金監控儀表板：{output_file}")
